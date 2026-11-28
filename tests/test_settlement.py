@@ -9,6 +9,70 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+class _RowCountingCursor:
+    """Delegates to a real cursor and reports how many rows were fetched."""
+
+    def __init__(self, cursor, on_rows) -> None:
+        self._cursor = cursor
+        self._on_rows = on_rows
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        self._on_rows(len(rows))
+        return rows
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        self._on_rows(0 if row is None else 1)
+        return row
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _WriteTxSpy:
+    """Connection wrapper counting settlement report scans by transaction state.
+
+    Only the settlement detail scans (``SELECT ... FROM reports ... ORDER BY id``)
+    are tallied: single-row lookups by id/station and ``COUNT(*)`` aggregates are
+    not "reading the round's report details".
+    """
+
+    def __init__(self, conn, stats: dict) -> None:
+        self._conn = conn
+        self._stats = stats
+        self._in_write_tx = False
+
+    def execute(self, sql, parameters=()):
+        cursor = self._conn.execute(sql, parameters)
+        normalized = " ".join(sql.split()).upper()
+        if normalized.startswith("BEGIN"):
+            self._in_write_tx = True
+        elif normalized in ("COMMIT", "ROLLBACK"):
+            self._in_write_tx = False
+        elif (
+            normalized.startswith("SELECT")
+            and "FROM REPORTS" in normalized
+            and "ORDER BY ID" in normalized
+            and "COUNT(*)" not in normalized
+        ):
+            key = "in_write_tx" if self._in_write_tx else "outside_write_tx"
+            return _RowCountingCursor(
+                cursor, lambda n: self._stats.__setitem__(key, self._stats.get(key, 0) + n)
+            )
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _spy_on_settlement_scans(db, monkeypatch) -> dict:
+    stats: dict[str, int] = {}
+    real_connect = db.connect
+    monkeypatch.setattr(db, "connect", lambda: _WriteTxSpy(real_connect(), stats))
+    return stats
+
+
 def claim(client: TestClient, station: str, round_no: int | None = None) -> dict:
     payload = {"station_id": station}
     if round_no is not None:
@@ -416,3 +480,112 @@ def test_settle_accepts_an_empty_body(client: TestClient) -> None:
     response = client.post("/api/settle")
     assert response.status_code == 200, response.text
     assert response.json()["included_stations"] == 2
+
+
+def test_settlement_write_transactions_read_no_report_details(db, monkeypatch) -> None:
+    """The snapshot is fetched outside the write transactions; the begin and
+    finalize write transactions fetch zero report-detail rows."""
+    from app.service import SettlementService
+
+    stats = _spy_on_settlement_scans(db, monkeypatch)
+    service = SettlementService(db, min_stations=2, demo_controls=True)
+    service.claim("plant-a", None)
+    service.claim("plant-b", None)
+    service.submit_report(
+        station_id="plant-a", round_no=1, sample_count=100, delta=[0.1, 0.0, 0.0]
+    )
+    service.submit_report(
+        station_id="plant-b", round_no=1, sample_count=300, delta=[0.3, 0.6, 0.0]
+    )
+
+    stats.clear()  # observe only the settlement itself
+    result = service.settle(1)
+    outside_rows = stats.get("outside_write_tx", 0)
+    inside_rows = stats.get("in_write_tx", 0)
+
+    assert result["status"] == "succeeded"
+    assert result["included_stations"] == 2
+    assert result["late_reports_included"] == 0
+    # The 2 snapshot rows were read outside any write transaction ...
+    assert outside_rows == 2
+    # ... and neither write transaction fetched report-detail rows.
+    assert inside_rows == 0
+
+
+def test_ingestion_during_settle_counted_once_and_only_late_rows_reread(
+    db, monkeypatch
+) -> None:
+    """Reports accepted while the merge runs are folded in exactly once, and
+    the finalize write transaction reads only those late arrivals - never the
+    already-snapshotted details."""
+    from app.service import SettlementService
+
+    stats = _spy_on_settlement_scans(db, monkeypatch)
+    service = SettlementService(db, min_stations=2, demo_controls=True)
+    early = 40
+    for index in range(early):
+        service.submit_report(
+            station_id=f"early-{index}",
+            round_no=1,
+            sample_count=10,
+            delta=[0.01 * (index % 5), 0.0, 0.0],
+        )
+
+    accepted: list[str] = []
+    lock = threading.Lock()
+
+    def submit(index: int) -> None:
+        station = f"late-{index}"
+        try:
+            service.submit_report(
+                station_id=station, round_no=1, sample_count=5, delta=[0.0, 0.1, 0.0]
+            )
+        except Exception:
+            return  # raced the publication instant and was rejected
+        with lock:
+            accepted.append(station)
+
+    outcome: dict = {}
+
+    def settle() -> None:
+        outcome["result"] = service.settle(1, aggregation_delay_seconds=2.0)
+
+    stats.clear()  # observe only the settlement window
+    worker = threading.Thread(target=settle)
+    worker.start()
+    time.sleep(0.5)  # snapshot taken, weighted merge in flight
+    threads = [threading.Thread(target=submit, args=(i,)) for i in range(15)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+
+    # Read accounting for the settlement window, captured before the
+    # verification reads below add their own scans.
+    outside_rows = stats.get("outside_write_tx", 0)
+    inside_rows = stats.get("in_write_tx", 0)
+
+    result = outcome["result"]
+    assert result["status"] == "succeeded"
+    assert len(accepted) == 15  # ingestion stayed open for the whole merge
+    assert result["included_stations"] == early + len(accepted)
+    assert result["late_reports_included"] == len(accepted)
+
+    # Every stored report is reflected in the published model exactly once.
+    stored = db.reports(1)
+    assert len(stored) == early + len(accepted)
+    total = sum(report.sample_count for report in stored)
+    expected = [0.5, 0.0, 0.0]
+    for report in stored:
+        for index, value in enumerate(report.delta):
+            expected[index] += value * report.sample_count / total
+    published = db.current_model()
+    assert published.sample_count == total
+    assert list(published.weights) == pytest.approx(expected)
+
+    # The 40 snapshot rows were read outside any write transaction; the
+    # finalize write transaction read only the 15 late arrivals.
+    assert outside_rows == early
+    assert inside_rows == len(accepted)

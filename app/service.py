@@ -2,15 +2,17 @@
 
 The HTTP layer stays thin; this module owns the order of operations:
 
-1. ``begin_settlement`` snapshots the reports and reserves the attempt inside a
-   short write transaction.  The transaction ends before aggregation begins.
-2. Aggregation is pure computation over the snapshot, deliberately outside any
-   transaction, so ingestion continues at full speed.
-3. ``finalize_settlement`` re-enters a write transaction, folds in every report
-   accepted meanwhile, publishes the model, and opens the next round in the same
+1. ``begin_settlement`` reads the report snapshot on a plain autocommit
+   connection (WAL readers never block writers) and then reserves the
+   attempt inside a short write transaction that touches no report details.
+2. Aggregation is pure computation over the snapshot, deliberately outside
+   any transaction, so ingestion continues at full speed.
+3. ``finalize_settlement`` re-enters a write transaction, reads only the
+   reports accepted after the snapshot (a monotonic-id range read), folds
+   them in, publishes the model, and opens the next round in the same
    commit.
-4. Any failure is recorded on the attempt only.  The live model and all stored
-   reports are left untouched, making a plain retry safe.
+4. Any failure is recorded on the attempt only.  The live model and all
+   stored reports are left untouched, making a plain retry safe.
 """
 
 from __future__ import annotations

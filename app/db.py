@@ -5,15 +5,20 @@ Design notes
 * All mutable state lives in SQLite (WAL mode) with one short-lived connection
   per operation, so state survives restarts and concurrent HTTP requests are
   serialized by the database itself.
-* Report ingestion, settlement snapshots, and publication use
-  ``BEGIN IMMEDIATE`` transactions.  The expensive weighted merge runs *outside*
-  any transaction, which is what keeps the service accepting reports while a
-  settlement is being computed.
+* Report ingestion and publication use ``BEGIN IMMEDIATE`` transactions.  The
+  settlement snapshot is read on a plain autocommit connection *before* the
+  attempt-reservation transaction opens, and the expensive weighted merge runs
+  outside any transaction.  Neither the snapshot scan nor the merge holds the
+  write lock, which is what keeps the service accepting reports at full speed
+  while a settlement is being computed.
 * The settlement snapshot is taken when the settlement starts.  Publication
-  re-reads the round inside its write transaction and folds any report that was
-  accepted during the computation into the aggregate incrementally (the merge
-  is an additive, sample-weighted sum, so this is mathematically identical to
-  recomputing everything).  Reports that race publication are ordered by the
+  re-validates the round inside its write transaction and reads only the
+  reports accepted after the snapshot - report ids are monotonic and the table
+  is append-only, so those are exactly ``id > max(snapshot ids)`` - folding
+  them into the aggregate incrementally (the merge is an additive,
+  sample-weighted sum, so this is mathematically identical to recomputing
+  everything, and every report is counted exactly once).  The snapshot details
+  are never re-read.  Reports that race publication are ordered by the
   database: they either commit before the publication transaction and are
   included, or wait and are rejected because the round is closed.
 * Model publication and opening the next round happen in that same transaction.
@@ -62,6 +67,11 @@ CREATE TABLE IF NOT EXISTS reports (
     received_at      REAL    NOT NULL,
     UNIQUE (station_id, round_no)
 );
+
+-- Covering index for the settlement reads: the snapshot scan, the
+-- snapshot-integrity COUNT, and the late-arrival range read at publication
+-- all filter by (round_no, id).
+CREATE INDEX IF NOT EXISTS idx_reports_round_id ON reports (round_no, id);
 
 CREATE TABLE IF NOT EXISTS settlements (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -426,10 +436,15 @@ class Database:
     ) -> tuple[int, Model, list[Report]]:
         """Reserve a settlement attempt and take the initial report snapshot.
 
-        The snapshot is read under ``BEGIN IMMEDIATE`` (so no report can be
-        inserted between the eligibility check and the snapshot) but the lock
-        is released immediately afterwards, long before aggregation runs.
+        The snapshot is read on a plain autocommit connection *before* any
+        write transaction opens: in WAL mode a reader never blocks writers,
+        so ingestion continues at full speed while the (potentially large)
+        detail rows are fetched.  The write transaction itself only validates
+        the round and inserts the ``running`` attempt row - it reads no
+        report details at all.  Reports committed after the snapshot are
+        picked up by ``finalize_settlement`` as late arrivals.
         """
+        snapshot = self.reports(round_no)
         conn = self.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -454,17 +469,16 @@ class Database:
                     "A settlement for this round is already being computed.",
                     context={"round": round_no, "settlement_id": int(running["id"])},
                 )
-            rows = conn.execute(
-                "SELECT * FROM reports WHERE round_no = ? ORDER BY id", (round_no,)
-            ).fetchall()
-            if len(rows) < min_reports:
+            # Reports are append-only, so the snapshot can only have grown
+            # since it was read; the eligibility check stays valid.
+            if len(snapshot) < min_reports:
                 raise AppError(
                     409,
                     "insufficient_reports",
                     f"At least {min_reports} stations must report before settlement.",
                     context={
                         "round": round_no,
-                        "received": len(rows),
+                        "received": len(snapshot),
                         "required": min_reports,
                     },
                 )
@@ -484,7 +498,7 @@ class Database:
                 (round_no, time.time()),
             )
             conn.execute("COMMIT")
-            return int(cur.lastrowid), _model(base_row), [_report(row) for row in rows]
+            return int(cur.lastrowid), _model(base_row), snapshot
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -504,10 +518,13 @@ class Database:
     ) -> tuple[Model, int, int, int]:
         """Publish the merged model and open the next round atomically.
 
-        Re-reads the round inside ``BEGIN IMMEDIATE``.  Reports accepted while
-        aggregation was running are folded into the accumulator; because the
-        merge is additive this is exactly the sample-weighted merge over every
-        report accepted before the publication instant.
+        The write transaction re-validates the round and folds in only the
+        reports accepted *after* the snapshot.  Report ids are monotonic and
+        the table is append-only, so those are exactly the rows with
+        ``id > max(snapshot ids)``: a small range read instead of re-reading
+        the whole round.  Because the merge is additive this is exactly the
+        sample-weighted merge over every report accepted before the
+        publication instant, each counted exactly once.
         """
         conn = self.connect()
         try:
@@ -544,19 +561,29 @@ class Database:
                     context={"round": round_no},
                 )
 
-            rows = conn.execute(
-                "SELECT * FROM reports WHERE round_no = ? ORDER BY id", (round_no,)
-            ).fetchall()
-            snapshot_ids = {report.id for report in snapshot}
-            present_ids = {int(row["id"]) for row in rows}
-            if not snapshot_ids <= present_ids:
+            # The snapshot was exactly the set of reports with id <=
+            # max_snapshot_id when it was taken.  The table is append-only,
+            # so a COUNT proves the snapshot is still intact - no detail
+            # rows are re-read - and the late arrivals are the rows above it.
+            max_snapshot_id = max((report.id for report in snapshot), default=0)
+            present = conn.execute(
+                "SELECT COUNT(*) AS n FROM reports WHERE round_no = ? AND id <= ?",
+                (round_no, max_snapshot_id),
+            ).fetchone()["n"]
+            if int(present) != len(snapshot):
                 raise AppError(
                     409,
                     "settlement_superseded",
                     "A report that was part of the snapshot no longer exists.",
                     context={"round": round_no},
                 )
-            late = [_report(row) for row in rows if int(row["id"]) not in snapshot_ids]
+            late = [
+                _report(row)
+                for row in conn.execute(
+                    "SELECT * FROM reports WHERE round_no = ? AND id > ? ORDER BY id",
+                    (round_no, max_snapshot_id),
+                ).fetchall()
+            ]
 
             dimension = len(base_model.weights)
             total_samples = int(snapshot_samples)
@@ -585,6 +612,7 @@ class Database:
                 base + contribution / total_samples
                 for base, contribution in zip(base_model.weights, accumulator, strict=True)
             )
+            included_stations = len(snapshot) + len(late)
 
             now = time.time()
             cur = conn.execute(
@@ -607,7 +635,7 @@ class Database:
                 "UPDATE settlements SET status = 'succeeded', finished_at = ?,"
                 " published_version = ?, included_stations = ?, included_samples = ?"
                 " WHERE id = ?",
-                (now, version, len(rows), total_samples, settlement_id),
+                (now, version, included_stations, total_samples, settlement_id),
             )
             conn.execute("COMMIT")
         except Exception:
@@ -616,7 +644,12 @@ class Database:
             raise
         finally:
             conn.close()
-        return Model(version, weights, total_samples, round_no, now), len(rows), total_samples, len(late)
+        return (
+            Model(version, weights, total_samples, round_no, now),
+            included_stations,
+            total_samples,
+            len(late),
+        )
 
     def fail_settlement(self, settlement_id: int, error: str) -> None:
         conn = self.connect()
